@@ -4,5 +4,6 @@ opencv-python
 scipy
 matplotlib
 pyyaml
+pillow
 # optional, to cross-check the metrics
 evo
