@@ -1,0 +1,8 @@
+# tested with Python 3.13, OpenCV 5.0.0, NumPy 2.4.6, SciPy, Matplotlib 3.11
+numpy
+opencv-python
+scipy
+matplotlib
+pyyaml
+# optional, to cross-check the metrics
+evo
