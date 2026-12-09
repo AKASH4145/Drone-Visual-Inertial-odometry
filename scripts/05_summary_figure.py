@@ -3,7 +3,7 @@
 Makes the summary figure for the README from the saved trajectories (no re-running).
 
 Panels:
-1. top view of the main sequence: ground truth, stage 1 VO, stage 2 VO, stage 3 VIO
+1. top view of the main sequence: ground truth and every stage
    (no alignment: every method starts at the true pose, so drift is shown as it is)
 2. tilt error (roll + pitch) over time on the main sequence
 3. ATE (SE3 aligned) for every sequence and stage, as grouped bars
@@ -32,6 +32,7 @@ METHODS = [  # label, output folder, file name, colour
     ("Stage 1: frame-to-frame VO", "02_stereo_vo", "vo_tum.txt", "C7"),
     ("Stage 2: local map + BA", "03_local_ba", "vo_tum.txt", "C1"),
     ("Stage 3: ESKF VIO (IMU + stage 2)", "04_eskf", "vio_tum.txt", "C0"),
+    ("Stage 4: SLAM (loop closure)", "09_loop", "slam_tum.txt", "C3"),
 ]
 
 
@@ -114,7 +115,7 @@ def main():
         print(f"| {label} | " + " | ".join(cells) + " |")
 
     # --- figure ---
-    fig = plt.figure(figsize=(16, 5.2))
+    fig = plt.figure(figsize=(18, 5.6))
     main = res[args.main_seq]
     ref = next(r for r in main.values() if r is not None)
 

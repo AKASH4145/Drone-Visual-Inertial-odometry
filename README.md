@@ -1,6 +1,6 @@
-# Drone Visual-Inertial Odometry
+# Drone Visual-Inertial Odometry and SLAM
 
-Stereo visual-inertial odometry (VIO) for a drone, written from scratch in Python and tested on real flights from the EuRoC MAV dataset.
+Stereo visual-inertial SLAM for a drone, written from scratch in Python and tested on real flights from the EuRoC MAV dataset: stereo visual odometry, local bundle adjustment, an error-state Kalman filter with the IMU, loop closure with a pose graph, and a dense 3D map.
 
 ![3D map and flight path](docs/orbit.gif)
 
@@ -17,11 +17,12 @@ Estimate the 6-DoF pose (position and orientation) of a drone from a stereo came
 1. Stage 1: frame-to-frame stereo visual odometry (VO)
 2. Stage 2: VO with a local map and sliding-window bundle adjustment
 3. Stage 3: fusing the VO with the IMU in an error-state Kalman filter (ESKF)
-4. Stage 5: a dense 3D map of the room built from the stereo images and the estimated poses
+4. Stage 4: loop closure and pose-graph optimisation, which makes it SLAM
+5. Stage 5: a dense 3D map of the room built from the stereo images and the estimated poses
 
 ## Tech stack
 
-Python, OpenCV (KLT tracking, stereo rectification, PnP + RANSAC, StereoSGBM), NumPy, SciPy (sparse least squares for bundle adjustment, rotations), Matplotlib. `evo` for cross-checking the metrics. Runs on a CPU laptop.
+Python, OpenCV (KLT tracking, ORB features, stereo rectification, PnP + RANSAC, StereoSGBM), NumPy, SciPy (sparse least squares for bundle adjustment and the pose graph, rotations), Matplotlib. `evo` for cross-checking the metrics. Runs on a CPU laptop.
 
 ## How it works
 
@@ -31,9 +32,11 @@ Python, OpenCV (KLT tracking, stereo rectification, PnP + RANSAC, StereoSGBM), N
 
 **Stage 3, ESKF VIO** (`04_eskf.py`). A loosely coupled error-state Kalman filter with a 15-dim error state (position, velocity, orientation, accelerometer bias, gyro bias). The IMU predicts the state at 200 Hz. Each camera frame, the filter is corrected with the VO's relative motion since the previous frame, using stochastic cloning to keep the previous pose in the state. Only relative motion is used, not the VO's absolute orientation, so gravity keeps roll and pitch from drifting and the IMU biases are estimated online. A chi-square test rejects VO frames that disagree with the IMU, for example when tracking fails.
 
-**Stage 5, dense 3D map** (`06_dense_map.py`). Every 10th frame, semi-global matching (StereoSGBM) gives a depth for almost every pixel. The points are moved into the world with that frame's pose and merged into a 2 cm voxel grid. A voxel is kept only if at least 3 different frames put a point in it: real surfaces are seen again and again, stereo mismatches are one-offs. The map is exported as a coloured point cloud (PLY) and rendered as a top view and an orbit video.
+**Stage 4, loop closure + pose graph** (`09_loop_closure.py`). Every 10th frame is a keyframe. ORB features of each new keyframe are matched against all keyframes more than 10 s older, by appearance only. A candidate is verified geometrically: the old keyframe's features get a 3D position from stereo, and PnP + RANSAC finds the relative pose between the two views. Accepted loops become extra edges in a pose graph whose other edges are the VIO motion between keyframes. The graph is optimised in 4-DoF (x, y, z, yaw), like VINS-Mono: roll and pitch are already held by gravity, so only position and heading drift. A Cauchy robust loss limits the effect of wrong loops. Two results are reported: causal (each pose uses only the loops found up to that moment, as in flight) and final (the whole flight corrected after the last loop).
 
-Each stage was first tested on synthetic data with known ground truth (rendered stereo images of a textured room, and a simulated IMU with EuRoC-like biases and noise) before running on the real flights.
+**Stage 5, dense 3D map** (`06_dense_map.py`). Every 10th frame, semi-global matching (StereoSGBM) gives a depth for almost every pixel. The points are moved into the world with that frame's pose and merged into a 2 cm voxel grid. A voxel is kept only if at least 3 different frames put a point in it: real surfaces are seen again and again, stereo mismatches are one-offs. The map is exported as a coloured point cloud (PLY) and rendered as a top view, an orbit video and a 4-panel video (camera, first person, third person, top view).
+
+Each stage was first tested on synthetic data with known ground truth (rendered stereo images of a textured room, a simulated IMU with EuRoC-like biases and noise, and a VIO trajectory with injected heading drift) before running on the real flights.
 
 ## Results
 
@@ -42,16 +45,19 @@ EuRoC MAV, Vicon Room 1, all three flights. ATE RMSE (absolute trajectory error)
 | Method | V1_01_easy (58.6 m) | V1_02_medium (75.9 m) | V1_03_difficult (78.9 m) |
 |---|---|---|---|
 | Stage 1: frame-to-frame VO | 8.0 cm | 46.7 cm | 55.6 cm |
-| Stage 2: local map + BA | **6.1 cm** | 31.6 cm | 107.2 cm |
-| Stage 3: ESKF VIO | 8.2 cm | **20.8 cm** | **15.1 cm** |
+| Stage 2: local map + BA | 6.1 cm | 31.6 cm | 107.2 cm |
+| Stage 3: ESKF VIO | 8.2 cm | 20.8 cm | 15.1 cm |
+| Stage 4: SLAM, causal (online) | 7.0 cm | 14.3 cm | 12.9 cm |
+| Stage 4: SLAM, final | **5.8 cm** | **12.3 cm** | **9.6 cm** |
 
-Settings were tuned on V1_01 and V1_02 only. V1_03 was held out and the final pipeline was run on it once.
+Settings were tuned on V1_01 and V1_02 only. V1_03 was held out and each stage was run on it once with fixed settings. The loop-closure settings were set before any real run.
 
 What the numbers show:
 
 - On the easy flight the camera alone is already good, and the IMU adds little.
 - On harder flights the VO keeps losing tracking (286 PnP failures out of 2113 frames on V1_03 for stage 1). The VIO stays at 15 to 21 cm. On V1_03 it cuts the error from 107 cm to 15 cm and rejects 194 bad VO frames.
 - Tilt (roll + pitch) error on V1_03 stays under 1 deg with the IMU, while the VO alone drifts to 32 deg.
+- Loop closure removes most of the heading drift the IMU cannot fix: in the last quarter of the flight, from 9.1 to 0.6 deg on V1_02 and from 6.2 to 1.4 deg on V1_03. Final error drops to 6 to 12 cm on all three flights.
 - The estimated gyro bias matches the ground truth bias within about 0.002 rad/s.
 - IMU only, without the camera, drifts by hundreds of metres on V1_01, so neither sensor works alone.
 - On V1_01, bundle adjustment lowers the stage 2 error from 9.8 cm (map without BA) to 6.1 cm.
@@ -74,12 +80,13 @@ On V1_01 the three maps look almost the same, because pose errors there (6 to 8 
 
 ## Limitations
 
-- **Heading still drifts.** Gravity tells the filter which way is down but not which way the drone faces, so yaw drifts slowly (about 6 deg over 100 s on V1_03). A heading reference such as satellite map fixes from gps-denied-nav, or loop closure, would fix this.
-- **Stage 2 is fragile on hard flights.** After a tracking failure it restarts from a guessed pose and builds new landmarks from it, so the error stays in the map. That is why it does worse than stage 1 on V1_03. It has no relocalisation.
+- **Wrong loops.** About 20% of the accepted loops (17 to 45 per flight) end up more than 4 sigma off after optimisation, most likely places that look alike, such as the checkerboards. The robust loss keeps them from damaging the result, but a stricter check before accepting a loop would be cleaner.
+- **The final result uses the whole flight.** The causal numbers are what a drone would have in flight; the final numbers correct the past after later loops are found.
+- **Stage 2 is fragile on hard flights.** After a tracking failure it restarts from a guessed pose and builds new landmarks from it, so the error stays in the map. That is why it does worse than stage 1 on V1_03. There is no relocalisation.
 - **A direction bias on V1_01.** On V1_01 the VO's direction of motion is off by a fixed ~5.7 deg compared with the ground truth, in both stage 1 and stage 2. I ruled out a time offset, scale, the camera-to-IMU offset and rotation, and the ground truth orientation (checked against the accelerometer). It does not appear on the synthetic data, is much smaller on V1_02, and the Kalman filter (which never sees ground truth) also cannot make the camera and IMU agree on that flight. The cause is still unknown. `02b_diagnose.py` has all the checks.
-- This is VIO with a mapping step, not SLAM: there is no loop closure, so the map does not correct the poses.
+- The pose graph corrects the trajectory; the dense map is built afterwards and is not used to correct the poses.
 - Stereo depth noise grows with distance (11 cm baseline), so walls in the map are 10 to 20 cm thick even with ground truth poses.
-- Python, so not real time with bundle adjustment on (about 10 to 17 fps on a laptop CPU, ESKF alone is fast).
+- Python, so not real time with bundle adjustment on (about 10 to 17 fps on a laptop CPU; the ESKF alone is fast). Loop detection compares each keyframe with every older one, which grows with flight length.
 
 ## Project structure
 
@@ -92,10 +99,12 @@ drone-visual-inertial-odometry/
     03_local_ba.py         stage 2: local map + sliding-window bundle adjustment (--no-ba to compare)
     04_eskf.py             stage 3: ESKF VIO (--imu-only for dead reckoning)
     05_summary_figure.py   results figure and table for this README
-    06_dense_map.py        stage 5: dense stereo map, PLY export, top view, orbit video
+    06_dense_map.py        stage 5: dense stereo map, PLY export, top view, orbit and 4-panel videos
     07_readme_media.py     map comparison image and orbit GIF for this README
+    08_make_clip.py        short share-ready clip from the 4-panel videos
+    09_loop_closure.py     stage 4: loop detection, verification and 4-DoF pose-graph optimisation
   docs/
-    results.png, map_comparison.png, orbit.gif
+    results.png, map_comparison.png, orbit.gif, clip.gif
   data/                    EuRoC sequences (not in the repo)
   outputs/                 trajectories and plots (not in the repo)
   requirements.txt
@@ -122,6 +131,7 @@ python scripts\01_check_data.py
 python scripts\02_stereo_vo.py --seq V1_03_difficult
 python scripts\03_local_ba.py --seq V1_03_difficult
 python scripts\04_eskf.py --seq V1_03_difficult
+python scripts\09_loop_closure.py --seq V1_03_difficult
 python scripts\05_summary_figure.py
 python scripts\06_dense_map.py --seq V1_03_difficult
 python scripts\06_dense_map.py --seq V1_03_difficult --poses vo2 --video-frames 0
@@ -129,19 +139,19 @@ python scripts\06_dense_map.py --seq V1_03_difficult --poses gt --video-frames 0
 python scripts\07_readme_media.py
 ```
 
-`map.ply` can be opened in CloudCompare or MeshLab.
+`06_dense_map.py --poses slam` builds the map from the loop-closed poses, and `--fpv` adds the 4-panel video. `map.ply` can be opened in CloudCompare or MeshLab.
 
 Each script prints its results and saves trajectories (TUM format) and plots to `outputs\<stage>\<sequence>\`. The trajectories can be checked with evo:
 
 ```powershell
-evo_ape tum outputs\04_eskf\V1_03_difficult\gt_tum.txt outputs\04_eskf\V1_03_difficult\vio_tum.txt -va
+evo_ape tum outputs\09_loop\V1_03_difficult\gt_tum.txt outputs\09_loop\V1_03_difficult\slam_tum.txt -va
 ```
 
 ## Future plans
 
-- Loop closure and pose-graph optimisation, to fix heading drift (this is what would make it SLAM)
+- A stricter loop check (for example, checking each new loop against the pose graph before accepting it) and bag-of-words place recognition, so loop search stays fast on long flights
 - Relocalisation after tracking failures
 - Tightly coupled VIO (MSCKF), using feature points directly in the filter
 - Fuse with gps-denied-nav satellite fixes for an absolute position and heading
-- Port the slow parts to C++ for real-time speed
+- Port the core to C++ for real-time speed
 - Test on the Machine Hall and Vicon Room 2 flights

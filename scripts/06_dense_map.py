@@ -19,6 +19,9 @@ Outputs (outputs/06_map/<seq>/<poses>/):
 - top.png      : top-down (orthographic) view with the trajectory and a 1 m scale bar
 - view.png     : perspective view with the trajectory
 - orbit.mp4    : camera circling the map while the drone flies its path
+- fpv.mp4      : with --fpv, a 4-panel video: real camera | first person (the map seen from the
+                 estimated pose; if the pose is right it lines up with the camera) / third person
+                 (chase camera behind the drone) | top view with the path so far
 
 Run from the project root (stage 3 must have been run for --poses vio):
     python scripts\\06_dense_map.py --seq V1_01_easy
@@ -42,6 +45,7 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parent.parent
 
 POSE_FILES = {
+    "slam": ("09_loop", "slam_tum.txt"),
     "vio": ("04_eskf", "vio_tum.txt"),
     "vo2": ("03_local_ba", "vo_tum.txt"),
     "vo1": ("02_stereo_vo", "vo_tum.txt"),
@@ -177,21 +181,91 @@ def render(P, bgr, T_cw, K, W, H, psize=2, path=None, upto=None):
     return img
 
 
-def render_top(P, bgr, path, W, H, lo, hi, margin=0.06):
-    """Orthographic top-down view (like a floor plan): higher points drawn over lower ones."""
+def render_fpv(P, bgr, T_cw, K, W, H, voxel, path_ahead=None, near=0.2):
+    """First-person render with a z-buffer. Near points get bigger splats so surfaces stay closed."""
     img = np.full((H, W, 3), 15, np.uint8)
+    Xc = P @ T_cw[:3, :3].T + T_cw[:3, 3]
+    m = Xc[:, 2] > near
+    Xc, col = Xc[m], bgr[m]
+    z = Xc[:, 2]
+    u0 = K[0, 0] * Xc[:, 0] / z + K[0, 2]
+    v0 = K[1, 1] * Xc[:, 1] / z + K[1, 2]
+    inside = (u0 > -8) & (u0 < W + 8) & (v0 > -8) & (v0 < H + 8)
+    u0, v0, z, col = u0[inside], v0[inside], z[inside], col[inside]
+    size = np.clip(np.ceil(1.3 * K[0, 0] * voxel / z), 1, 8).astype(int)
+    pix, zz, cc = [], [], []
+    for s in np.unique(size):
+        sel = size == s
+        us, vs = (u0[sel] - s / 2).astype(int), (v0[sel] - s / 2).astype(int)
+        for du in range(s):
+            for dv in range(s):
+                uu, vv = us + du, vs + dv
+                ok = (uu >= 0) & (uu < W) & (vv >= 0) & (vv < H)
+                pix.append(vv[ok] * W + uu[ok])
+                zz.append(z[sel][ok])
+                cc.append(col[sel][ok])
+    if pix:
+        pix, zz, cc = np.concatenate(pix), np.concatenate(zz), np.concatenate(cc)
+        order = np.lexsort((zz, pix))  # by pixel, nearest first
+        pix, cc = pix[order], cc[order]
+        first = np.r_[True, pix[1:] != pix[:-1]]
+        img.reshape(-1, 3)[pix[first]] = cc[first]
+    if path_ahead is not None and len(path_ahead) > 1:
+        pc = path_ahead @ T_cw[:3, :3].T + T_cw[:3, 3]
+        good = pc[:, 2] > 0.3
+        pu = K[0, 0] * pc[:, 0] / np.where(good, pc[:, 2], 1) + K[0, 2]
+        pv = K[1, 1] * pc[:, 1] / np.where(good, pc[:, 2], 1) + K[1, 2]
+        pts = np.stack([pu, pv], 1)
+        for a, b, ga, gb in zip(pts[:-1], pts[1:], good[:-1], good[1:]):
+            if ga and gb and np.all(np.abs(a) < 4 * W) and np.all(np.abs(b) < 4 * W):
+                cv2.line(img, tuple(int(c) for c in a), tuple(int(c) for c in b), (255, 255, 255), 2, cv2.LINE_AA)
+    return img
+
+
+def draw_path(img, pts_w, T_cw, K, colour, thick=2, near=0.3):
+    """Draw a 3D polyline (world frame) into a perspective image."""
+    if len(pts_w) < 2:
+        return
+    W = img.shape[1]
+    pc = pts_w @ T_cw[:3, :3].T + T_cw[:3, 3]
+    good = pc[:, 2] > near
+    pu = K[0, 0] * pc[:, 0] / np.where(good, pc[:, 2], 1) + K[0, 2]
+    pv = K[1, 1] * pc[:, 1] / np.where(good, pc[:, 2], 1) + K[1, 2]
+    pts = np.stack([pu, pv], 1)
+    for a, b, ga, gb in zip(pts[:-1], pts[1:], good[:-1], good[1:]):
+        if ga and gb and np.all(np.abs(a) < 4 * W) and np.all(np.abs(b) < 4 * W):
+            cv2.line(img, tuple(int(c) for c in a), tuple(int(c) for c in b), colour, thick, cv2.LINE_AA)
+
+
+def project_point(p_w, T_cw, K):
+    pc = T_cw[:3, :3] @ p_w + T_cw[:3, 3]
+    if pc[2] < 0.1:
+        return None
+    return int(K[0, 0] * pc[0] / pc[2] + K[0, 2]), int(K[1, 1] * pc[1] / pc[2] + K[1, 2])
+
+
+def top_mapping(W, H, lo, hi, margin=0.06):
+    """World (x, y) -> pixel mapping for an orthographic top view that fits lo..hi into W x H."""
     s = (1 - 2 * margin) * min(W / (hi[0] - lo[0]), H / (hi[1] - lo[1]))
     cxw, cyw = (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2
     to_px = lambda X: np.stack([W / 2 + s * (X[:, 0] - cxw), H / 2 - s * (X[:, 1] - cyw)], 1).astype(np.int32)
+    return to_px, s
+
+
+def render_top(P, bgr, path, W, H, lo, hi, margin=0.06):
+    """Orthographic top-down view (like a floor plan): higher points drawn over lower ones."""
+    img = np.full((H, W, 3), 15, np.uint8)
+    to_px, s = top_mapping(W, H, lo, hi, margin)
     uv = to_px(P)
     ok = (uv[:, 0] >= 0) & (uv[:, 0] < W - 1) & (uv[:, 1] >= 0) & (uv[:, 1] < H - 1)
     order = np.argsort(P[ok, 2])
     uv, col = uv[ok][order], bgr[ok][order]
     for d in [(0, 0), (1, 0), (0, 1), (1, 1)]:
         img[uv[:, 1] + d[1], uv[:, 0] + d[0]] = col
-    pts = to_px(path)
-    cv2.polylines(img, [pts.reshape(-1, 1, 2)], False, (255, 255, 255), 2, cv2.LINE_AA)
-    cv2.circle(img, tuple(int(c) for c in pts[0]), 7, (0, 200, 0), -1, cv2.LINE_AA)
+    if path is not None:
+        pts = to_px(path)
+        cv2.polylines(img, [pts.reshape(-1, 1, 2)], False, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.circle(img, tuple(int(c) for c in pts[0]), 7, (0, 200, 0), -1, cv2.LINE_AA)
     # 1 m scale bar
     x0, y0 = int(W * margin), int(H * (1 - margin / 2))
     cv2.line(img, (x0, y0), (x0 + int(s), y0), (230, 230, 230), 3)
@@ -199,16 +273,25 @@ def render_top(P, bgr, path, W, H, lo, hi, margin=0.06):
     return img
 
 
+def label(img, text):
+    cv2.putText(img, text, (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 0, 0), 4, cv2.LINE_AA)
+    cv2.putText(img, text, (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 255), 2, cv2.LINE_AA)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seq", default="V1_01_easy")
-    ap.add_argument("--poses", choices=["vio", "vo2", "vo1", "gt"], default="vio")
+    ap.add_argument("--poses", choices=["slam", "vio", "vo2", "vo1", "gt"], default="vio")
     ap.add_argument("--step", type=int, default=10, help="use every N-th frame")
     ap.add_argument("--stride", type=int, default=2, help="pixel step when turning disparity into points")
     ap.add_argument("--voxel", type=float, default=0.02, help="voxel size for thinning (m)")
     ap.add_argument("--max-depth", type=float, default=4.0, help="ignore points further than this (m); depth noise grows with distance squared")
     ap.add_argument("--min-views", type=int, default=3, help="keep a voxel only if this many frames saw it (removes one-off noise)")
-    ap.add_argument("--video-frames", type=int, default=300, help="0 = no video")
+    ap.add_argument("--video-frames", type=int, default=300, help="frames in the orbit video, 0 = no video")
+    ap.add_argument("--fpv", action="store_true", help="also make the 4-panel video: camera, first person, third person, top view")
+    ap.add_argument("--fpv-step", type=int, default=4, help="use every N-th camera frame in the 4-panel video")
+    ap.add_argument("--fpv-from", type=float, default=0.0, help="4-panel video: start time in the flight (s)")
+    ap.add_argument("--fpv-to", type=float, default=0.0, help="4-panel video: end time in the flight (s), 0 = to the end")
     args = ap.parse_args()
 
     mav = ROOT / "data" / args.seq / "mav0"
@@ -336,6 +419,79 @@ def main():
             vw.write(img)
         vw.release()
         print(f"video    : {out / 'orbit.mp4'}")
+
+    # --- 4-panel video: camera | first person / third person | top view ---
+    if args.fpv:
+        Kc = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]])
+        fps = 20.0 / args.fpv_step * 2  # plays at 2x real time
+        t_fr = (ts0[frames] - ts0[frames[0]]) / 1e9
+        win = t_fr >= args.fpv_from
+        if args.fpv_to > 0:
+            win &= t_fr <= args.fpv_to
+        sel = frames[win][::args.fpv_step]
+        name = "fpv.mp4" if (args.fpv_from == 0 and args.fpv_to == 0) else f"fpv_{args.fpv_from:g}-{args.fpv_to:g}s.mp4"
+        vw = cv2.VideoWriter(str(out / name), cv2.VideoWriter_fourcc(*"mp4v"), fps, (2 * W, 2 * H))
+
+        # top view background drawn once, path and drone added per frame
+        top_base = render_top(P, bgr, None, H, H, lo, hi)
+        to_px, _ = top_mapping(H, H, lo, hi)
+        path_px = to_px(path)
+        pad = (W - H) // 2
+
+        # camera viewing direction projected on the floor, smoothed over ~1 s for a steady chase camera
+        cam_T = np.array([T_p[j[i]] @ T_body_rect for i in frames])
+        fwd = cam_T[:, :3, 2].copy()
+        fwd[:, 2] = 0
+        ker = np.ones(21) / 21
+        fwd = np.stack([np.convolve(fwd[:, c], ker, mode="same") for c in range(3)], 1)
+        fwd /= np.linalg.norm(fwd, axis=1, keepdims=True) + 1e-9
+
+        t0 = time.time()
+        for n, i in enumerate(sel):
+            k = int(np.searchsorted(frames, i))
+            T_wc = cam_T[k]
+            p_now = path[k]
+
+            # 1. real camera
+            L = cv2.remap(cv2.imread(str(mav / "cam0" / "data" / names0[i]), cv2.IMREAD_GRAYSCALE),
+                          *map0, cv2.INTER_LINEAR)
+            cam = cv2.cvtColor(L, cv2.COLOR_GRAY2BGR)
+            label(cam, "camera")
+
+            # 2. first person: the map seen from the estimated camera pose, next 3 s of path ahead
+            fp = render_fpv(P, bgr, np.linalg.inv(T_wc), Kc, W, H, args.voxel, path[k:k + 60])
+            label(fp, f"first person (map from {args.poses} pose)")
+
+            # 3. third person: chase camera 1.8 m behind and 1.0 m above, looking just ahead of the drone
+            eye = p_now - 1.8 * fwd[k] + np.array([0, 0, 1.0])
+            T_chase = look_at(eye, p_now + 0.6 * fwd[k])
+            tp = render_fpv(P, bgr, T_chase, Kc, W, H, args.voxel, near=1.2)
+            draw_path(tp, path[max(0, k - 200):k + 1], T_chase, Kc, (255, 255, 255), 2)
+            q = project_point(p_now, T_chase, Kc)
+            if q is not None:
+                cv2.circle(tp, q, 8, (0, 0, 255), -1, cv2.LINE_AA)
+                h = project_point(p_now + 0.35 * T_wc[:3, 2], T_chase, Kc)  # where the camera points
+                if h is not None:
+                    cv2.arrowedLine(tp, q, h, (0, 0, 255), 2, cv2.LINE_AA, tipLength=0.3)
+            label(tp, "third person")
+
+            # 4. top view: path so far, drone and its heading
+            tv = top_base.copy()
+            cv2.polylines(tv, [path_px[:k + 1].reshape(-1, 1, 2)], False, (255, 255, 255), 2, cv2.LINE_AA)
+            c = tuple(int(v) for v in path_px[k])
+            hpx = to_px((p_now + 0.5 * fwd[k])[None])[0]
+            cv2.arrowedLine(tv, c, tuple(int(v) for v in hpx), (0, 0, 255), 2, cv2.LINE_AA, tipLength=0.35)
+            cv2.circle(tv, c, 7, (0, 0, 255), -1, cv2.LINE_AA)
+            top = np.full((H, W, 3), 15, np.uint8)
+            top[:, pad:pad + H] = tv
+            t_s = (ts0[i] - ts0[frames[0]]) / 1e9
+            label(top, f"top view   t = {t_s:5.1f} s")
+
+            vw.write(np.vstack([np.hstack([cam, fp]), np.hstack([tp, top])]))
+            if (n + 1) % 100 == 0:
+                print(f"  video {n + 1}/{len(sel)} frames  {time.time() - t0:5.1f} s")
+        vw.release()
+        print(f"video    : {out / name}")
 
 
 if __name__ == "__main__":
